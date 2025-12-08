@@ -11,7 +11,7 @@ import { Game } from './game.entity';
 import { ShipType, PlayerType } from './ship-placement.entity';
 
 @Entity('moves')
-@Unique(['gameId', 'row', 'col'])
+@Unique(['gameId', 'playerType', 'row', 'col'])
 export class Move {
   @PrimaryGeneratedColumn('uuid')
   id: string;

@@ -5,14 +5,14 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, QueryFailedError } from 'typeorm';
 import { Game, GameStatus } from './entities/game.entity';
 import { ShipPlacement, ShipType, PlayerType } from './entities/ship-placement.entity';
 import { Move } from './entities/move.entity';
 import { CreateGameDto } from './dto/create-game.dto';
 import { PlaceShipsDto } from './dto/place-ships.dto';
 import { MakeMoveDto } from './dto/make-move.dto';
-import { GameLogicService } from './game-logic.service';
+import { GameLogicService, SHIP_SIZES } from './game-logic.service';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { UserStats } from '../users/entities/user-stats.entity';
@@ -118,43 +118,74 @@ export class GamesService {
       allPositions.push(...ship.positions);
     }
 
-    // Save ship placements
-    const shipPlacements = placeShipsDto.ships.map((ship) =>
-      this.shipPlacementsRepository.create({
-        gameId,
+    try {
+      // Save ship placements using insert to avoid relation issues
+      const shipPlacementsData = placeShipsDto.ships.map((ship) => ({
+        gameId: gameId,
         playerType: PlayerType.USER,
         shipType: ship.shipType,
         positions: ship.positions,
-      }),
-    );
+      }));
 
-    await this.shipPlacementsRepository.save(shipPlacements);
+      await this.shipPlacementsRepository.insert(shipPlacementsData);
 
-    // Update game status
-    game.status = GameStatus.PLACING_SHIPS;
-    await this.gamesRepository.save(game);
+      // Update game status
+      await this.gamesRepository.update(gameId, {
+        status: GameStatus.PLACING_SHIPS,
+      });
 
-    // If AI opponent, place AI ships automatically
-    if (game.aiOpponent) {
-      await this.placeAIShips(gameId);
-      game.status = GameStatus.IN_PROGRESS;
-      await this.gamesRepository.save(game);
+      // If AI opponent, place AI ships automatically
+      if (game.aiOpponent) {
+        try {
+          await this.placeAIShips(gameId);
+          await this.gamesRepository.update(gameId, {
+            status: GameStatus.IN_PROGRESS,
+          });
+        } catch (aiError) {
+          console.error('Error placing AI ships:', aiError);
+          console.error('AI Error stack:', aiError instanceof Error ? aiError.stack : 'No stack trace');
+          // Rollback user ships if AI placement fails
+          await this.shipPlacementsRepository.delete({
+            gameId,
+            playerType: PlayerType.USER,
+          });
+          await this.gamesRepository.update(gameId, {
+            status: GameStatus.WAITING,
+          });
+          throw new BadRequestException(
+            `Failed to place AI ships: ${aiError instanceof Error ? aiError.message : 'Unknown error'}`,
+          );
+        }
+      }
+
+      return this.findOne(gameId, userId);
+    } catch (error) {
+      console.error('Error placing ships:', error);
+      console.error('Error stack:', error instanceof Error ? error.stack : 'No stack trace');
+      if (error instanceof NotFoundException || error instanceof BadRequestException) {
+        throw error;
+      }
+      throw new BadRequestException(
+        `Failed to place ships: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      );
     }
-
-    return this.findOne(gameId, userId);
   }
 
   private async placeAIShips(gameId: string): Promise<void> {
     const aiShips = this.generateRandomShipPlacements();
-    const shipPlacements = aiShips.map((ship) =>
-      this.shipPlacementsRepository.create({
-        gameId,
-        playerType: PlayerType.AI,
-        shipType: ship.shipType,
-        positions: ship.positions,
-      }),
-    );
-    await this.shipPlacementsRepository.save(shipPlacements);
+    
+    if (aiShips.length !== 5) {
+      throw new Error(`Failed to generate all AI ships. Generated ${aiShips.length} instead of 5`);
+    }
+
+    const shipPlacementsData = aiShips.map((ship) => ({
+      gameId: gameId,
+      playerType: PlayerType.AI,
+      shipType: ship.shipType,
+      positions: ship.positions,
+    }));
+
+    await this.shipPlacementsRepository.insert(shipPlacementsData);
   }
 
   private generateRandomShipPlacements(): Array<{
@@ -176,11 +207,12 @@ export class GamesService {
     ];
 
     for (const shipType of shipTypes) {
-      const size = this.gameLogicService['SHIP_SIZES'][shipType];
+      const size = SHIP_SIZES[shipType];
       let placed = false;
       let attempts = 0;
+      const maxAttempts = 1000;
 
-      while (!placed && attempts < 100) {
+      while (!placed && attempts < maxAttempts) {
         const horizontal = Math.random() > 0.5;
         const row = Math.floor(Math.random() * 10);
         const col = Math.floor(Math.random() * 10);
@@ -210,6 +242,10 @@ export class GamesService {
           placed = true;
         }
         attempts++;
+      }
+
+      if (!placed) {
+        throw new Error(`Failed to place ${shipType} after ${maxAttempts} attempts`);
       }
     }
 
@@ -284,16 +320,149 @@ export class GamesService {
       }
     }
 
-    // Save move
-    const move = this.movesRepository.create({
-      gameId,
-      playerType: PlayerType.USER,
-      row: makeMoveDto.row,
-      col: makeMoveDto.col,
-      hit: hitResult.hit,
-      shipSunk: shipSunk || null,
-    });
-    await this.movesRepository.save(move);
+    // Save move - handle race condition where duplicate request tries to insert same move
+    let move: Move;
+    let isDuplicate = false;
+    try {
+      move = this.movesRepository.create({
+        gameId,
+        playerType: PlayerType.USER,
+        row: makeMoveDto.row,
+        col: makeMoveDto.col,
+        hit: hitResult.hit,
+        shipSunk: shipSunk || null,
+      });
+      await this.movesRepository.save(move);
+    } catch (error) {
+      // Handle unique constraint violation (race condition)
+      const pgError = error as any;
+      if (
+        error instanceof QueryFailedError &&
+        (pgError.code === '23505' ||
+          pgError.driverError?.code === '23505' ||
+          (pgError.message && pgError.message.includes('duplicate key')))
+      ) {
+        // Move was already created by another request, try to find it with retry
+        let existingMove: Move | null = null;
+        const maxRetries = 3;
+        for (let i = 0; i < maxRetries; i++) {
+          existingMove = await this.movesRepository.findOne({
+            where: {
+              gameId,
+              row: makeMoveDto.row,
+              col: makeMoveDto.col,
+              playerType: PlayerType.USER,
+            },
+          });
+          
+          if (existingMove) {
+            break;
+          }
+          
+          // Wait a bit before retrying (exponential backoff)
+          if (i < maxRetries - 1) {
+            await new Promise(resolve => setTimeout(resolve, 50 * (i + 1)));
+          }
+        }
+
+        if (!existingMove) {
+          // Move exists (constraint violation proves it) but we can't retrieve it yet
+          // This can happen due to transaction isolation - reload game state and return success
+          const currentGame = await this.findOne(gameId, userId);
+          
+          // Re-check if move exists now
+          existingMove = await this.movesRepository.findOne({
+            where: {
+              gameId,
+              row: makeMoveDto.row,
+              col: makeMoveDto.col,
+              playerType: PlayerType.USER,
+            },
+          });
+          
+          if (!existingMove) {
+            // Still can't find it - this is unusual but treat as duplicate success
+            // The constraint violation means the move exists, so return success
+            return {
+              hit: hitResult.hit,
+              shipSunk: shipSunk || undefined,
+              gameFinished: currentGame.status === GameStatus.FINISHED,
+              winner: currentGame.status === GameStatus.FINISHED 
+                ? (currentGame.winnerId === userId ? 'user' : 'ai')
+                : undefined,
+            };
+          }
+        }
+
+        move = existingMove;
+        hitResult.hit = existingMove.hit;
+        shipSunk = existingMove.shipSunk || undefined;
+        isDuplicate = true;
+        
+        // Wait a bit for the other request to finish processing
+        await new Promise(resolve => setTimeout(resolve, 100));
+        
+        // Reload game to get current state (other request should have updated it)
+        let currentGame = await this.findOne(gameId, userId);
+        if (currentGame.status === GameStatus.FINISHED) {
+          return {
+            hit: existingMove.hit,
+            shipSunk: existingMove.shipSunk || undefined,
+            gameFinished: true,
+            winner: currentGame.winnerId === userId ? 'user' : 'ai',
+          };
+        }
+        
+        // Verify game state is consistent - check if game should be finished
+        const allUserMovesFresh = await this.movesRepository.find({
+          where: { gameId, playerType: PlayerType.USER },
+        });
+        const aiShipsFresh = await this.shipPlacementsRepository.find({
+          where: { gameId, playerType: PlayerType.AI },
+        });
+        
+        const allAIShipsSunk = this.gameLogicService.areAllShipsSunk(
+          aiShipsFresh.map((s) => ({
+            shipType: s.shipType,
+            positions: s.positions as Array<{ row: number; col: number }>,
+          })),
+          allUserMovesFresh,
+        );
+        
+        // Reload game again to get latest status before checking
+        currentGame = await this.findOne(gameId, userId);
+        if (allAIShipsSunk && currentGame.status !== GameStatus.FINISHED) {
+          // Game should be finished but isn't - finish it
+          await this.gamesRepository.update(gameId, {
+            status: GameStatus.FINISHED,
+            winnerId: userId,
+            finishedAt: new Date(),
+            aiShipsSunk: currentGame.aiShipsSunk,
+          });
+          await this.updateUserStats(userId, true);
+          currentGame = await this.findOne(gameId, userId);
+          return {
+            hit: existingMove.hit,
+            shipSunk: existingMove.shipSunk || undefined,
+            gameFinished: true,
+            winner: 'user',
+          };
+        }
+        
+        // Reload one more time to get latest state after potential AI move
+        currentGame = await this.findOne(gameId, userId);
+        return {
+          hit: existingMove.hit,
+          shipSunk: existingMove.shipSunk || undefined,
+          gameFinished: currentGame.status === GameStatus.FINISHED,
+          winner: currentGame.status === GameStatus.FINISHED
+            ? (currentGame.winnerId === userId ? 'user' : 'ai')
+            : undefined,
+        };
+      } else {
+        throw error;
+      }
+    }
 
     // Check if all AI ships are sunk
     const allAIShipsSunk = this.gameLogicService.areAllShipsSunk(
@@ -308,12 +477,14 @@ export class GamesService {
     let winner: string | undefined;
 
     if (allAIShipsSunk) {
-      game.status = GameStatus.FINISHED;
-      game.winnerId = userId;
-      game.finishedAt = new Date();
       gameFinished = true;
       winner = 'user';
-      await this.gamesRepository.save(game);
+      await this.gamesRepository.update(gameId, {
+        status: GameStatus.FINISHED,
+        winnerId: userId,
+        finishedAt: new Date(),
+        aiShipsSunk: game.aiShipsSunk,
+      });
       await this.updateUserStats(userId, true);
     } else {
       // AI makes a move
@@ -336,15 +507,18 @@ export class GamesService {
       );
 
       if (allUserShipsSunk) {
-        game.status = GameStatus.FINISHED;
-        game.winnerId = null; // AI won
-        game.finishedAt = new Date();
         gameFinished = true;
         winner = 'ai';
-        await this.gamesRepository.save(game);
+        await this.gamesRepository.update(gameId, {
+          status: GameStatus.FINISHED,
+          winnerId: null,
+          finishedAt: new Date(),
+        });
         await this.updateUserStats(userId, false);
       } else {
-        await this.gamesRepository.save(game);
+        await this.gamesRepository.update(gameId, {
+          aiShipsSunk: game.aiShipsSunk,
+        });
       }
     }
 
@@ -357,69 +531,110 @@ export class GamesService {
   }
 
   private async makeAIMove(gameId: string): Promise<{ row: number; col: number; hit: boolean }> {
-    // Simple AI: random shot (can be improved with smart targeting)
-    const existingMoves = await this.movesRepository.find({
-      where: { gameId, playerType: PlayerType.AI },
-    });
-
-    let row: number, col: number;
+    const maxAttempts = 100;
     let attempts = 0;
-    do {
-      row = Math.floor(Math.random() * 10);
-      col = Math.floor(Math.random() * 10);
-      attempts++;
-    } while (
-      existingMoves.some((m) => m.row === row && m.col === col) &&
-      attempts < 100
-    );
+    let move: Move | null = null;
 
-    // Get user ship placements
-    const userShips = await this.shipPlacementsRepository.find({
-      where: { gameId, playerType: PlayerType.USER },
-    });
+    while (attempts < maxAttempts && !move) {
+      const existingMoves = await this.movesRepository.find({
+        where: { gameId, playerType: PlayerType.AI },
+      });
 
-    const hitResult = this.gameLogicService.checkHit(
-      row,
-      col,
-      userShips.map((s) => ({
-        shipType: s.shipType,
-        positions: s.positions as Array<{ row: number; col: number }>,
-      })),
-    );
-
-    // Get all AI moves to check if ship is sunk
-    const allAIMoves = [
-      ...existingMoves,
-      { row, col, hit: hitResult.hit },
-    ];
-
-    let shipSunk: ShipType | undefined;
-    if (hitResult.hit) {
-      for (const ship of userShips) {
-        const positions = ship.positions as Array<{ row: number; col: number }>;
-        const allHit = positions.every((pos) =>
-          allAIMoves.some(
-            (m) => m.row === pos.row && m.col === pos.col && m.hit,
-          ),
-        );
-        if (allHit) {
-          shipSunk = ship.shipType;
-          break;
+      const availablePositions: Array<{ row: number; col: number }> = [];
+      for (let r = 0; r < 10; r++) {
+        for (let c = 0; c < 10; c++) {
+          if (!existingMoves.some((m) => m.row === r && m.col === c)) {
+            availablePositions.push({ row: r, col: c });
+          }
         }
+      }
+
+      if (availablePositions.length === 0) {
+        throw new Error('No available positions for AI move');
+      }
+
+      const randomIndex = Math.floor(Math.random() * availablePositions.length);
+      const { row, col } = availablePositions[randomIndex];
+
+      const existingMove = await this.movesRepository.findOne({
+        where: {
+          gameId,
+          row,
+          col,
+          playerType: PlayerType.AI,
+        },
+      });
+
+      if (existingMove) {
+        attempts++;
+        continue;
+      }
+
+      const userShips = await this.shipPlacementsRepository.find({
+        where: { gameId, playerType: PlayerType.USER },
+      });
+
+      const hitResult = this.gameLogicService.checkHit(
+        row,
+        col,
+        userShips.map((s) => ({
+          shipType: s.shipType,
+          positions: s.positions as Array<{ row: number; col: number }>,
+        })),
+      );
+
+      const allAIMoves = [
+        ...existingMoves,
+        { row, col, hit: hitResult.hit },
+      ];
+
+      let shipSunk: ShipType | undefined;
+      if (hitResult.hit) {
+        for (const ship of userShips) {
+          const positions = ship.positions as Array<{ row: number; col: number }>;
+          const allHit = positions.every((pos) =>
+            allAIMoves.some(
+              (m) => m.row === pos.row && m.col === pos.col && m.hit,
+            ),
+          );
+          if (allHit) {
+            shipSunk = ship.shipType;
+            break;
+          }
+        }
+      }
+
+      try {
+        const newMove = this.movesRepository.create({
+          gameId,
+          playerType: PlayerType.AI,
+          row,
+          col,
+          hit: hitResult.hit,
+          shipSunk: shipSunk || null,
+        });
+        move = await this.movesRepository.save(newMove);
+      } catch (error) {
+        const pgError = error as any;
+        if (
+          error instanceof QueryFailedError &&
+          (pgError.code === '23505' ||
+            pgError.driverError?.code === '23505' ||
+            (pgError.message && pgError.message.includes('duplicate key')))
+        ) {
+          attempts++;
+          await new Promise(resolve => setTimeout(resolve, 10));
+          continue;
+        }
+        throw error;
       }
     }
 
-    const move = this.movesRepository.create({
-      gameId,
-      playerType: PlayerType.AI,
-      row,
-      col,
-      hit: hitResult.hit,
-      shipSunk: shipSunk || null,
-    });
-    await this.movesRepository.save(move);
+    if (!move) {
+      throw new Error('Failed to make AI move after maximum attempts');
+    }
 
-    return { row, col, hit: hitResult.hit };
+    return { row: move.row, col: move.col, hit: move.hit };
   }
 
   private async updateUserStats(userId: string, won: boolean): Promise<void> {

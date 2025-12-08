@@ -1,9 +1,16 @@
-import { IsArray, IsEnum, ValidateNested, ArrayMinSize, ArrayMaxSize } from 'class-validator';
+import { IsArray, IsEnum, ValidateNested, ArrayMinSize, ArrayMaxSize, IsNumber, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ShipType } from '../entities/ship-placement.entity';
 
 export class PositionDto {
+  @IsNumber()
+  @Min(0)
+  @Max(9)
   row: number;
+
+  @IsNumber()
+  @Min(0)
+  @Max(9)
   col: number;
 }
 
