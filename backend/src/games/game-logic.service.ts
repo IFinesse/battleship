@@ -71,7 +71,49 @@ export class GameLogicService {
       }
     }
 
+    // Check for adjacent ships (must have at least 1 cell gap in all directions)
+    for (const pos of positions) {
+      const adjacentPositions = this.getAdjacentPositions(pos.row, pos.col);
+      for (const adjPos of adjacentPositions) {
+        if (existingShips.some((s) => s.row === adjPos.row && s.col === adjPos.col)) {
+          return {
+            valid: false,
+            error: 'Ships must have at least one cell gap between them (horizontally, vertically, or diagonally)',
+          };
+        }
+      }
+    }
+
     return { valid: true };
+  }
+
+  private getAdjacentPositions(row: number, col: number): Position[] {
+    const adjacent: Position[] = [];
+    const directions = [
+      { dr: -1, dc: -1 }, // top-left
+      { dr: -1, dc: 0 },  // top
+      { dr: -1, dc: 1 },  // top-right
+      { dr: 0, dc: -1 },  // left
+      { dr: 0, dc: 1 },   // right
+      { dr: 1, dc: -1 },  // bottom-left
+      { dr: 1, dc: 0 },   // bottom
+      { dr: 1, dc: 1 },   // bottom-right
+    ];
+
+    for (const dir of directions) {
+      const newRow = row + dir.dr;
+      const newCol = col + dir.dc;
+      if (
+        newRow >= 0 &&
+        newRow < this.GRID_SIZE &&
+        newCol >= 0 &&
+        newCol < this.GRID_SIZE
+      ) {
+        adjacent.push({ row: newRow, col: newCol });
+      }
+    }
+
+    return adjacent;
   }
 
   private areConsecutive(numbers: number[]): boolean {
@@ -126,6 +168,25 @@ export class GameLogicService {
       }
     }
     return true;
+  }
+
+  getAdjacentPositionsForShip(positions: Position[]): Position[] {
+    const adjacentSet = new Set<string>();
+    
+    for (const pos of positions) {
+      const adjacent = this.getAdjacentPositions(pos.row, pos.col);
+      for (const adjPos of adjacent) {
+        const key = `${adjPos.row},${adjPos.col}`;
+        if (!positions.some((p) => p.row === adjPos.row && p.col === adjPos.col)) {
+          adjacentSet.add(key);
+        }
+      }
+    }
+
+    return Array.from(adjacentSet).map((key) => {
+      const [row, col] = key.split(',').map(Number);
+      return { row, col };
+    });
   }
 }
 

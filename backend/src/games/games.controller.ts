@@ -30,7 +30,8 @@ export class GamesController {
 
   @Get(':id')
   async findOne(@Request() req, @Param('id') id: string) {
-    return this.gamesService.findOne(id, req.user.id);
+    const game = await this.gamesService.findOne(id, req.user.id);
+    return { ...game, aiTurnActive: this.gamesService.isAiTurnActive(id) };
   }
 
   @Post(':id/ships')

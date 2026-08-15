@@ -25,7 +25,9 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
   constructor(
     private gamesService: GamesService,
     private jwtService: JwtService,
-  ) {}
+  ) {
+    this.gamesService.setGateway(this);
+  }
 
   async handleConnection(client: Socket) {
     try {
