@@ -8,14 +8,6 @@ import {
 } from 'typeorm';
 import { Game } from './game.entity';
 
-export enum ShipType {
-  CARRIER = 'carrier',
-  BATTLESHIP = 'battleship',
-  CRUISER = 'cruiser',
-  SUBMARINE = 'submarine',
-  DESTROYER = 'destroyer',
-}
-
 export enum PlayerType {
   USER = 'user',
   AI = 'ai',
@@ -36,8 +28,8 @@ export class ShipPlacement {
   @Column({ name: 'player_type', type: 'varchar' })
   playerType: PlayerType;
 
-  @Column({ name: 'ship_type', type: 'varchar' })
-  shipType: ShipType;
+  @Column({ name: 'figure_id', type: 'varchar', length: 64 })
+  figureId: string;
 
   @Column({ type: 'jsonb' })
   positions: Array<{ row: number; col: number }>;

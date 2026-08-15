@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS games (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     ai_opponent BOOLEAN DEFAULT true,
+    board_size INTEGER NOT NULL DEFAULT 10,
+    fleet JSONB NOT NULL DEFAULT '[]',
     status VARCHAR(50) DEFAULT 'waiting' CHECK (status IN ('waiting', 'placing_ships', 'in_progress', 'finished')),
     winner_id UUID REFERENCES users(id),
     user_ships_sunk INTEGER DEFAULT 0,
@@ -32,7 +34,7 @@ CREATE TABLE IF NOT EXISTS ship_placements (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     game_id UUID NOT NULL REFERENCES games(id) ON DELETE CASCADE,
     player_type VARCHAR(10) NOT NULL CHECK (player_type IN ('user', 'ai')),
-    ship_type VARCHAR(20) NOT NULL CHECK (ship_type IN ('carrier', 'battleship', 'cruiser', 'submarine', 'destroyer')),
+    figure_id VARCHAR(64) NOT NULL,
     positions JSONB NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -41,10 +43,10 @@ CREATE TABLE IF NOT EXISTS moves (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     game_id UUID NOT NULL REFERENCES games(id) ON DELETE CASCADE,
     player_type VARCHAR(10) NOT NULL CHECK (player_type IN ('user', 'ai')),
-    row INTEGER NOT NULL CHECK (row >= 0 AND row < 10),
-    col INTEGER NOT NULL CHECK (col >= 0 AND col < 10),
+    row INTEGER NOT NULL,
+    col INTEGER NOT NULL,
     hit BOOLEAN NOT NULL,
-    ship_sunk VARCHAR(20) CHECK (ship_sunk IN ('carrier', 'battleship', 'cruiser', 'submarine', 'destroyer')),
+    figure_sunk VARCHAR(64),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(game_id, row, col)
 );
@@ -104,6 +106,58 @@ async function main() {
     } else {
       console.log('Moves unique-constraint fix already applied, skipping.');
     }
+
+    // --- Configurable board size + custom fleet ---------------------------
+    // Backfill pre-existing games with the legacy 10x10 / classic-5-ships
+    // setup so old games remain loadable, then generalize the schema.
+    await client.query(`
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS board_size INTEGER NOT NULL DEFAULT 10
+    `);
+    await client.query(`
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS fleet JSONB
+    `);
+    await client.query(`
+      UPDATE games SET fleet = '[
+        {"figureId":"carrier","count":1},{"figureId":"battleship","count":1},
+        {"figureId":"cruiser","count":1},{"figureId":"submarine","count":1},
+        {"figureId":"destroyer","count":1}
+      ]'::jsonb
+      WHERE fleet IS NULL
+    `);
+    await client.query(`ALTER TABLE games ALTER COLUMN fleet SET DEFAULT '[]'`);
+    await client.query(`ALTER TABLE games ALTER COLUMN fleet SET NOT NULL`);
+
+    const { rows: shipTypeCol } = await client.query(`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'ship_placements' AND column_name = 'ship_type'
+    `);
+    if (shipTypeCol.length > 0) {
+      await client.query(`ALTER TABLE ship_placements DROP CONSTRAINT IF EXISTS ship_placements_ship_type_check`);
+      await client.query(`ALTER TABLE ship_placements RENAME COLUMN ship_type TO figure_id`);
+      await client.query(`ALTER TABLE ship_placements ALTER COLUMN figure_id TYPE VARCHAR(64)`);
+      console.log('ship_placements.ship_type -> figure_id rename applied.');
+    } else {
+      console.log('ship_placements.figure_id already present, skipping rename.');
+    }
+
+    const { rows: shipSunkCol } = await client.query(`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'moves' AND column_name = 'ship_sunk'
+    `);
+    if (shipSunkCol.length > 0) {
+      await client.query(`ALTER TABLE moves DROP CONSTRAINT IF EXISTS moves_ship_sunk_check`);
+      await client.query(`ALTER TABLE moves RENAME COLUMN ship_sunk TO figure_sunk`);
+      await client.query(`ALTER TABLE moves ALTER COLUMN figure_sunk TYPE VARCHAR(64)`);
+      console.log('moves.ship_sunk -> figure_sunk rename applied.');
+    } else {
+      console.log('moves.figure_sunk already present, skipping rename.');
+    }
+
+    // Row/col bounds are now app-level (validated against each game's
+    // board_size), since boards are no longer always 10x10.
+    await client.query(`ALTER TABLE moves DROP CONSTRAINT IF EXISTS moves_row_check`);
+    await client.query(`ALTER TABLE moves DROP CONSTRAINT IF EXISTS moves_col_check`);
+    console.log('Configurable board size / custom fleet schema applied.');
   } finally {
     await client.end();
   }

@@ -10,6 +10,7 @@ import {
 import { User } from '../../users/entities/user.entity';
 import { ShipPlacement } from './ship-placement.entity';
 import { Move } from './move.entity';
+import { FleetEntry } from '../figures/figure.types';
 
 export enum GameStatus {
   WAITING = 'waiting',
@@ -32,6 +33,12 @@ export class Game {
 
   @Column({ name: 'ai_opponent', default: true })
   aiOpponent: boolean;
+
+  @Column({ name: 'board_size', default: 10 })
+  boardSize: number;
+
+  @Column({ type: 'jsonb', default: () => "'[]'" })
+  fleet: FleetEntry[];
 
   @Column({
     type: 'varchar',

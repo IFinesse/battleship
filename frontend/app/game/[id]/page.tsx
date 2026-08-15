@@ -1,24 +1,32 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
+import { DndContext, DragEndEvent, DragMoveEvent, DragOverlay, DragStartEvent } from "@dnd-kit/core";
 import { useAuth } from "@/contexts/AuthContext";
 import Layout from "@/components/Layout";
-import GameBoard, { CellState } from "@/components/GameBoard";
+import GameBoard, { CellState, cellSizeForBoard } from "@/components/GameBoard";
+import DroppableBoard, { BOARD_DROPPABLE_ID } from "@/components/DroppableBoard";
+import DraggableItem from "@/components/DraggableItem";
+import FigurePreview from "@/components/FigurePreview";
 import { api } from "@/lib/api";
 import { io, Socket } from "socket.io-client";
 import { getAuthToken } from "@/lib/api";
+import { getFigureCatalog, FigureDefinition, FleetEntry } from "@/lib/games-api";
+import { getOrientations, Position } from "@/lib/shapes";
 
 interface Ship {
-  shipType: string;
-  positions: Array<{ row: number; col: number }>;
+  figureId: string;
+  positions: Position[];
 }
 
 interface Game {
   id: string;
   status: string;
   winnerId?: string | null;
-  shipPlacements?: Ship[];
+  boardSize: number;
+  fleet: FleetEntry[];
+  shipPlacements?: (Ship & { playerType: string })[];
   moves?: Array<{
     row: number;
     col: number;
@@ -27,21 +35,10 @@ interface Game {
   }>;
 }
 
-const SHIP_SIZES: Record<string, number> = {
-  carrier: 5,
-  battleship: 4,
-  cruiser: 3,
-  submarine: 3,
-  destroyer: 2,
-};
-
-const SHIP_NAMES: Record<string, string> = {
-  carrier: "Carrier (5)",
-  battleship: "Battleship (4)",
-  cruiser: "Cruiser (3)",
-  submarine: "Submarine (3)",
-  destroyer: "Destroyer (2)",
-};
+interface RemainingInstance {
+  instanceKey: string;
+  figureId: string;
+}
 
 export default function GamePage() {
   const params = useParams();
@@ -52,11 +49,13 @@ export default function GamePage() {
   const [game, setGame] = useState<Game | null>(null);
   const [loadingGame, setLoadingGame] = useState(true);
   const [placingShips, setPlacingShips] = useState(false);
-  const [selectedShip, setSelectedShip] = useState<string | null>(null);
-  const [shipOrientation, setShipOrientation] = useState<
-    "horizontal" | "vertical"
-  >("horizontal");
+  const [catalog, setCatalog] = useState<FigureDefinition[]>([]);
   const [userShips, setUserShips] = useState<Ship[]>([]);
+  const [rotationByInstance, setRotationByInstance] = useState<Record<string, number>>({});
+  const [activeDrag, setActiveDrag] = useState<{ figureId: string; cells: Position[] } | null>(null);
+  const [dragPreview, setDragPreview] = useState<{ cells: Position[]; valid: boolean } | null>(null);
+  const boardContainerRef = useRef<HTMLDivElement>(null);
+
   const [socket, setSocket] = useState<Socket | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const seenAiMovesRef = useRef<Set<string>>(new Set());
@@ -100,6 +99,12 @@ export default function GamePage() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, loading, gameId]);
+
+  useEffect(() => {
+    getFigureCatalog()
+      .then(setCatalog)
+      .catch((error) => console.error("Failed to load figure catalog:", error));
+  }, []);
 
   // Poll while the AI's turn is running, independent of the WebSocket, so
   // the board keeps updating (and eventually unlocks) even if a push update
@@ -220,9 +225,11 @@ export default function GamePage() {
     setSocket(newSocket);
   };
 
+  const boardSize = game?.boardSize ?? 10;
+
   const createEmptyGrid = (): CellState[][] => {
-    return Array.from({ length: 10 }, () =>
-      Array.from({ length: 10 }, () => "empty" as CellState)
+    return Array.from({ length: boardSize }, () =>
+      Array.from({ length: boardSize }, () => "empty" as CellState)
     );
   };
 
@@ -279,51 +286,104 @@ export default function GamePage() {
     return grid;
   };
 
-  const handlePlaceShip = async (row: number, col: number) => {
-    if (!selectedShip) return;
+  // Figures still waiting to be placed: the configured fleet minus whatever
+  // has already been dropped onto the board, expanded to one tray tile per
+  // remaining instance.
+  const remainingInstances: RemainingInstance[] = useMemo(() => {
+    if (!game) return [];
+    const placedCounts: Record<string, number> = {};
+    userShips.forEach((s) => {
+      placedCounts[s.figureId] = (placedCounts[s.figureId] ?? 0) + 1;
+    });
 
-    if (userShips.some((s) => s.shipType === selectedShip)) {
-      alert("This ship type has already been placed");
-      return;
-    }
-
-    const size = SHIP_SIZES[selectedShip];
-    const positions: Array<{ row: number; col: number }> = [];
-
-    for (let i = 0; i < size; i++) {
-      if (shipOrientation === "horizontal") {
-        if (col + i >= 10) return;
-        positions.push({ row, col: col + i });
-      } else {
-        if (row + i >= 10) return;
-        positions.push({ row: row + i, col });
+    const instances: RemainingInstance[] = [];
+    for (const entry of game.fleet) {
+      const remaining = entry.count - (placedCounts[entry.figureId] ?? 0);
+      for (let i = 0; i < remaining; i++) {
+        instances.push({ instanceKey: `${entry.figureId}-${i}`, figureId: entry.figureId });
       }
     }
+    return instances;
+  }, [game, userShips]);
 
-    const allPositions = userShips.flatMap((s) => s.positions);
-    const hasOverlap = positions.some((pos) =>
-      allPositions.some(
-        (existing) => existing.row === pos.row && existing.col === pos.col
-      )
-    );
+  const totalFleetSize = game?.fleet.reduce((sum, e) => sum + e.count, 0) ?? 0;
 
-    if (hasOverlap) {
-      alert("Ship overlaps with existing ship");
+  const getFigure = (figureId: string): FigureDefinition | undefined =>
+    catalog.find((f) => f.id === figureId);
+
+  const getInstanceShape = (figureId: string, instanceKey: string): Position[] | null => {
+    const figure = getFigure(figureId);
+    if (!figure) return null;
+    const orientations = getOrientations(figure);
+    const rotation = rotationByInstance[instanceKey] ?? 0;
+    return orientations[rotation % orientations.length];
+  };
+
+  const handleRotate = (instanceKey: string) => {
+    setRotationByInstance((prev) => ({ ...prev, [instanceKey]: (prev[instanceKey] ?? 0) + 1 }));
+  };
+
+  const isPlacementValidClientSide = (cells: Position[]): boolean => {
+    if (cells.some((c) => c.row < 0 || c.row >= boardSize || c.col < 0 || c.col >= boardSize)) {
+      return false;
+    }
+    const existing = userShips.flatMap((s) => s.positions);
+    return !cells.some((c) => existing.some((e) => e.row === c.row && e.col === c.col));
+  };
+
+  const computeDragCells = (event: DragMoveEvent | DragEndEvent): Position[] | null => {
+    if (event.over?.id !== BOARD_DROPPABLE_ID) return null;
+    if (!boardContainerRef.current) return null;
+
+    const data = event.active.data.current as { figureId: string; instanceKey: string } | undefined;
+    if (!data) return null;
+
+    const shape = getInstanceShape(data.figureId, data.instanceKey);
+    if (!shape) return null;
+
+    const itemRect = event.active.rect.current.translated;
+    if (!itemRect) return null;
+
+    const boardRect = boardContainerRef.current.getBoundingClientRect();
+    const cellPx = cellSizeForBoard(boardSize);
+    const anchorCol = Math.round((itemRect.left - boardRect.left) / cellPx);
+    const anchorRow = Math.round((itemRect.top - boardRect.top) / cellPx);
+
+    return shape.map((c) => ({ row: anchorRow + c.row, col: anchorCol + c.col }));
+  };
+
+  const handleDragStart = (event: DragStartEvent) => {
+    const data = event.active.data.current as { figureId: string; instanceKey: string } | undefined;
+    if (!data) return;
+    const shape = getInstanceShape(data.figureId, data.instanceKey);
+    setActiveDrag(shape ? { figureId: data.figureId, cells: shape } : null);
+  };
+
+  const handleDragMove = (event: DragMoveEvent) => {
+    const cells = computeDragCells(event);
+    if (!cells) {
+      setDragPreview(null);
       return;
     }
+    setDragPreview({ cells, valid: isPlacementValidClientSide(cells) });
+  };
 
-    const newShip: Ship = {
-      shipType: selectedShip,
-      positions,
-    };
+  const handleDragEnd = (event: DragEndEvent) => {
+    setDragPreview(null);
+    setActiveDrag(null);
 
+    const cells = computeDragCells(event);
+    if (!cells || !isPlacementValidClientSide(cells)) return;
+
+    const data = event.active.data.current as { figureId: string; instanceKey: string } | undefined;
+    if (!data) return;
+
+    const newShip: Ship = { figureId: data.figureId, positions: cells };
     const updatedShips = [...userShips, newShip];
     setUserShips(updatedShips);
-    setSelectedShip(null);
 
-    const requiredShips = Object.keys(SHIP_SIZES);
-    if (updatedShips.length === requiredShips.length) {
-      await submitShips(updatedShips);
+    if (updatedShips.length === totalFleetSize) {
+      submitShips(updatedShips);
     }
   };
 
@@ -331,7 +391,7 @@ export default function GamePage() {
     try {
       const payload = {
         ships: ships.map((ship) => ({
-          shipType: ship.shipType,
+          figureId: ship.figureId,
           positions: ship.positions.map((pos) => ({
             row: pos.row,
             col: pos.col,
@@ -339,7 +399,6 @@ export default function GamePage() {
         })),
       };
 
-      console.log("Submitting ships:", payload);
       await api.post(`/games/${gameId}/ships`, payload);
       setPlacingShips(false);
       await loadGame();
@@ -377,9 +436,9 @@ export default function GamePage() {
       isNaN(rowInt) ||
       isNaN(colInt) ||
       rowInt < 0 ||
-      rowInt > 9 ||
+      rowInt >= boardSize ||
       colInt < 0 ||
-      colInt > 9
+      colInt >= boardSize
     ) {
       console.error("Invalid cell coordinates:", { row, col, rowInt, colInt });
       alert("Invalid cell coordinates");
@@ -507,10 +566,6 @@ export default function GamePage() {
     }
   };
 
-  const remainingShips = Object.keys(SHIP_SIZES).filter(
-    (shipType) => !userShips.some((s) => s.shipType === shipType)
-  );
-
   if (loading || loadingGame) {
     return (
       <Layout>
@@ -542,76 +597,69 @@ export default function GamePage() {
             ← Back to Menu
           </button>
           <h1 className="text-2xl font-bold">Game {gameId.slice(0, 8)}</h1>
-          <p className="text-gray-600">Status: {gameStatus}</p>
+          <p className="text-gray-600">
+            Status: {gameStatus} · Board: {boardSize}×{boardSize}
+          </p>
         </div>
 
         {placingShips ? (
-          <div className="paper p-6 rounded-lg">
-            <h2 className="text-xl font-bold mb-4">Place Your Ships</h2>
-            <div className="mb-4">
-              <p className="text-sm text-gray-600 mb-2">
-                Select a ship and click on the grid to place it
+          <DndContext onDragStart={handleDragStart} onDragMove={handleDragMove} onDragEnd={handleDragEnd}>
+            <div className="paper p-6 rounded-lg">
+              <h2 className="text-xl font-bold mb-4">Place Your Ships</h2>
+              <p className="text-sm text-gray-600 mb-4">
+                Drag a figure from your fleet onto the board. Use the rotate button on a
+                tile to change its orientation before dragging it.
               </p>
-              <div className="flex gap-2 mb-4">
-                <button
-                  onClick={() => setShipOrientation("horizontal")}
-                  className={`px-4 py-2 rounded ${
-                    shipOrientation === "horizontal"
-                      ? "bg-blue-600 text-white"
-                      : "bg-gray-200"
-                  }`}
-                >
-                  Horizontal
-                </button>
-                <button
-                  onClick={() => setShipOrientation("vertical")}
-                  className={`px-4 py-2 rounded ${
-                    shipOrientation === "vertical"
-                      ? "bg-blue-600 text-white"
-                      : "bg-gray-200"
-                  }`}
-                >
-                  Vertical
-                </button>
-              </div>
-              <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mb-4">
-                {Object.entries(SHIP_NAMES).map(([type, name]) => {
-                  const isPlaced = userShips.some((s) => s.shipType === type);
-                  return (
-                    <button
-                      key={type}
-                      onClick={() => {
-                        if (!isPlaced) {
-                          setSelectedShip(type);
-                        }
-                      }}
-                      disabled={isPlaced}
-                      className={`px-4 py-2 rounded ${
-                        selectedShip === type
-                          ? "bg-blue-600 text-white"
-                          : isPlaced
-                          ? "bg-gray-300 text-gray-500 cursor-not-allowed"
-                          : "bg-gray-200 hover:bg-gray-300"
-                      }`}
-                    >
-                      {name}
-                    </button>
-                  );
-                })}
-              </div>
-              {remainingShips.length > 0 && (
-                <p className="text-sm text-gray-600">
-                  Remaining: {remainingShips.length} ships
+
+              {remainingInstances.length > 0 && (
+                <div className="flex flex-wrap gap-3 mb-6">
+                  {remainingInstances.map(({ instanceKey, figureId }) => {
+                    const figure = getFigure(figureId);
+                    const shape = getInstanceShape(figureId, instanceKey);
+                    if (!figure || !shape) return null;
+                    return (
+                      <div key={instanceKey} className="paper rounded-lg p-3 flex flex-col items-center gap-2">
+                        <DraggableItem
+                          id={`tray-${instanceKey}`}
+                          data={{ figureId, instanceKey }}
+                          className="flex flex-col items-center"
+                        >
+                          <FigurePreview cells={shape} cellPx={12} />
+                        </DraggableItem>
+                        <div className="text-xs font-medium text-center">{figure.displayName}</div>
+                        {figure.rotatable && (
+                          <button
+                            onClick={() => handleRotate(instanceKey)}
+                            className="text-xs px-2 py-1 rounded bg-gray-200 hover:bg-gray-300"
+                          >
+                            ⟳ Rotate
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {remainingInstances.length > 0 && (
+                <p className="text-sm text-gray-600 mb-4">
+                  Remaining: {remainingInstances.length} of {totalFleetSize} pieces
                 </p>
               )}
+
+              <DroppableBoard
+                grid={buildUserGrid()}
+                label="Your Board"
+                previewCells={dragPreview?.cells}
+                previewValid={dragPreview?.valid}
+                containerRef={boardContainerRef}
+              />
             </div>
-            <GameBoard
-              grid={buildUserGrid()}
-              onCellClick={handlePlaceShip}
-              showShips={true}
-              label="Your Board"
-            />
-          </div>
+
+            <DragOverlay>
+              {activeDrag && <FigurePreview cells={activeDrag.cells} cellPx={cellSizeForBoard(boardSize)} />}
+            </DragOverlay>
+          </DndContext>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="paper p-6 rounded-lg">

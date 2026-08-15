@@ -7,12 +7,13 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, QueryFailedError } from 'typeorm';
 import { Game, GameStatus } from './entities/game.entity';
-import { ShipPlacement, ShipType, PlayerType } from './entities/ship-placement.entity';
+import { ShipPlacement, PlayerType } from './entities/ship-placement.entity';
 import { Move } from './entities/move.entity';
 import { CreateGameDto } from './dto/create-game.dto';
 import { PlaceShipsDto } from './dto/place-ships.dto';
 import { MakeMoveDto } from './dto/make-move.dto';
-import { GameLogicService, SHIP_SIZES } from './game-logic.service';
+import { GameLogicService } from './game-logic.service';
+import { FleetEntry, Position } from './figures/figure.types';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { UserStats } from '../users/entities/user-stats.entity';
@@ -30,7 +31,7 @@ export class GamesService {
     private dataSource: DataSource,
     private gameLogicService: GameLogicService,
   ) {}
-  
+
   private gameGateway: any;
 
   // Games currently running an AI turn in the background; new moves are
@@ -50,6 +51,8 @@ export class GamesService {
     const game = this.gamesRepository.create({
       userId,
       aiOpponent: createGameDto.aiOpponent ?? true,
+      boardSize: createGameDto.boardSize,
+      fleet: createGameDto.fleet,
       status: GameStatus.WAITING,
     });
     return this.gamesRepository.save(game);
@@ -100,33 +103,29 @@ export class GamesService {
       throw new BadRequestException('Ships already placed');
     }
 
-    // Validate all ship placements
-    const allPositions: Array<{ row: number; col: number }> = [];
-    const requiredShips = [
-      ShipType.CARRIER,
-      ShipType.BATTLESHIP,
-      ShipType.CRUISER,
-      ShipType.SUBMARINE,
-      ShipType.DESTROYER,
-    ];
-
-    const placedShipTypes = placeShipsDto.ships.map((s) => s.shipType);
-    for (const requiredShip of requiredShips) {
-      if (!placedShipTypes.includes(requiredShip)) {
-        throw new BadRequestException(`Missing ship: ${requiredShip}`);
-      }
+    // The submitted ships must match this game's configured fleet exactly
+    // (same figures, same counts) — no more, no less.
+    const requiredFigureIds = this.expandFleet(game.fleet);
+    const submittedFigureIds = placeShipsDto.ships.map((s) => s.figureId);
+    if (!this.multisetsEqual(requiredFigureIds, submittedFigureIds)) {
+      throw new BadRequestException(
+        "Submitted ships must match this game's configured fleet exactly",
+      );
     }
 
+    // Validate all ship placements
+    const allPositions: Position[] = [];
     for (const ship of placeShipsDto.ships) {
-      const validation = this.gameLogicService.validateShipPlacement(
-        ship.shipType,
+      const validation = this.gameLogicService.validateFigurePlacement(
+        ship.figureId,
         ship.positions,
         allPositions,
+        game.boardSize,
       );
 
       if (!validation.valid) {
         throw new BadRequestException(
-          `Invalid placement for ${ship.shipType}: ${validation.error}`,
+          `Invalid placement for ${ship.figureId}: ${validation.error}`,
         );
       }
 
@@ -138,7 +137,7 @@ export class GamesService {
       const shipPlacementsData = placeShipsDto.ships.map((ship) => ({
         gameId: gameId,
         playerType: PlayerType.USER,
-        shipType: ship.shipType,
+        figureId: ship.figureId,
         positions: ship.positions,
       }));
 
@@ -149,10 +148,11 @@ export class GamesService {
         status: GameStatus.PLACING_SHIPS,
       });
 
-      // If AI opponent, place AI ships automatically
+      // If AI opponent, place AI ships automatically (mirroring the exact
+      // same fleet the player just placed)
       if (game.aiOpponent) {
         try {
-          await this.placeAIShips(gameId);
+          await this.placeAIShips(game);
           await this.gamesRepository.update(gameId, {
             status: GameStatus.IN_PROGRESS,
           });
@@ -186,99 +186,47 @@ export class GamesService {
     }
   }
 
-  private async placeAIShips(gameId: string): Promise<void> {
-    const aiShips = this.generateRandomShipPlacements();
-    
-    if (aiShips.length !== 5) {
-      throw new Error(`Failed to generate all AI ships. Generated ${aiShips.length} instead of 5`);
+  private async placeAIShips(game: Game): Promise<void> {
+    const requiredCount = this.expandFleet(game.fleet).length;
+    const placed = this.gameLogicService.attemptFleetPlacement(game.fleet, game.boardSize, 2000);
+
+    if (!placed || placed.length !== requiredCount) {
+      throw new Error(`Failed to place all AI ships (expected ${requiredCount})`);
     }
 
-    const shipPlacementsData = aiShips.map((ship) => ({
-      gameId: gameId,
+    const shipPlacementsData = placed.map((ship) => ({
+      gameId: game.id,
       playerType: PlayerType.AI,
-      shipType: ship.shipType,
+      figureId: ship.figureId,
       positions: ship.positions,
     }));
 
     await this.shipPlacementsRepository.insert(shipPlacementsData);
   }
 
-  private generateRandomShipPlacements(): Array<{
-    shipType: ShipType;
-    positions: Array<{ row: number; col: number }>;
-  }> {
-    const ships: Array<{
-      shipType: ShipType;
-      positions: Array<{ row: number; col: number }>;
-    }> = [];
-    const allPositions: Array<{ row: number; col: number }> = [];
-
-    const shipTypes: ShipType[] = [
-      ShipType.CARRIER,
-      ShipType.BATTLESHIP,
-      ShipType.CRUISER,
-      ShipType.SUBMARINE,
-      ShipType.DESTROYER,
-    ];
-
-    for (const shipType of shipTypes) {
-      const size = SHIP_SIZES[shipType];
-      let placed = false;
-      let attempts = 0;
-      const maxAttempts = 1000;
-
-      while (!placed && attempts < maxAttempts) {
-        const horizontal = Math.random() > 0.5;
-        const row = Math.floor(Math.random() * 10);
-        const col = Math.floor(Math.random() * 10);
-
-        const positions: Array<{ row: number; col: number }> = [];
-        let valid = true;
-
-        for (let i = 0; i < size; i++) {
-          const pos = horizontal
-            ? { row, col: col + i }
-            : { row: row + i, col };
-
-          if (
-            pos.row >= 10 ||
-            pos.col >= 10 ||
-            allPositions.some((p) => p.row === pos.row && p.col === pos.col)
-          ) {
-            valid = false;
-            break;
-          }
-          positions.push(pos);
-        }
-
-        if (valid) {
-          const validation = this.gameLogicService.validateShipPlacement(
-            shipType,
-            positions,
-            allPositions,
-          );
-          if (validation.valid) {
-            ships.push({ shipType, positions });
-            allPositions.push(...positions);
-            placed = true;
-          }
-        }
-        attempts++;
-      }
-
-      if (!placed) {
-        throw new Error(`Failed to place ${shipType} after ${maxAttempts} attempts`);
+  /** Expands a fleet ({figureId, count}[]) into one entry per individual piece. */
+  private expandFleet(fleet: FleetEntry[]): string[] {
+    const ids: string[] = [];
+    for (const entry of fleet ?? []) {
+      for (let i = 0; i < entry.count; i++) {
+        ids.push(entry.figureId);
       }
     }
+    return ids;
+  }
 
-    return ships;
+  private multisetsEqual(a: string[], b: string[]): boolean {
+    if (a.length !== b.length) return false;
+    const sortedA = [...a].sort();
+    const sortedB = [...b].sort();
+    return sortedA.every((v, i) => v === sortedB[i]);
   }
 
   async makeMove(
     gameId: string,
     userId: string,
     makeMoveDto: MakeMoveDto,
-  ): Promise<{ hit: boolean; shipSunk?: ShipType; gameFinished?: boolean; winner?: string }> {
+  ): Promise<{ hit: boolean; figureSunk?: string; gameFinished?: boolean; winner?: string }> {
     if (this.aiTurnLocks.has(gameId)) {
       throw new BadRequestException("Please wait for the AI's turn to finish");
     }
@@ -287,6 +235,15 @@ export class GamesService {
 
     if (game.status !== GameStatus.IN_PROGRESS) {
       throw new BadRequestException('Game is not in progress');
+    }
+
+    if (
+      makeMoveDto.row < 0 ||
+      makeMoveDto.row >= game.boardSize ||
+      makeMoveDto.col < 0 ||
+      makeMoveDto.col >= game.boardSize
+    ) {
+      throw new BadRequestException('Move is outside the board');
     }
 
     // Check if this position was already shot
@@ -312,10 +269,7 @@ export class GamesService {
     const hitResult = this.gameLogicService.checkHit(
       makeMoveDto.row,
       makeMoveDto.col,
-      aiShips.map((s) => ({
-        shipType: s.shipType,
-        positions: s.positions as Array<{ row: number; col: number }>,
-      })),
+      aiShips.map((s) => ({ positions: s.positions as Position[] })),
     );
 
     // Get all user moves to check if ship is sunk
@@ -328,12 +282,12 @@ export class GamesService {
       { row: makeMoveDto.row, col: makeMoveDto.col, hit: hitResult.hit },
     ];
 
-    let shipSunk: ShipType | undefined;
-    let sunkShipPositions: Array<{ row: number; col: number }> | undefined;
+    let figureSunk: string | undefined;
+    let sunkShipPositions: Position[] | undefined;
     if (hitResult.hit) {
       // Check if this hit sunk a ship (must not have already been sunk by a previous move)
       for (const ship of aiShips) {
-        const positions = ship.positions as Array<{ row: number; col: number }>;
+        const positions = ship.positions as Position[];
         const wasAlreadySunk = positions.every((pos) =>
           userMoves.some(
             (m) => m.row === pos.row && m.col === pos.col && m.hit,
@@ -348,7 +302,7 @@ export class GamesService {
           ),
         );
         if (allHit) {
-          shipSunk = ship.shipType;
+          figureSunk = ship.figureId;
           sunkShipPositions = positions;
           game.aiShipsSunk += 1;
           break;
@@ -358,7 +312,6 @@ export class GamesService {
 
     // Save move - handle race condition where duplicate request tries to insert same move
     let move: Move;
-    let isDuplicate = false;
     try {
       move = this.movesRepository.create({
         gameId,
@@ -366,18 +319,19 @@ export class GamesService {
         row: makeMoveDto.row,
         col: makeMoveDto.col,
         hit: hitResult.hit,
-        shipSunk: shipSunk || null,
+        figureSunk: figureSunk || null,
       });
       await this.movesRepository.save(move);
 
       // If a ship was sunk, mark all adjacent cells as misses
-      if (shipSunk && sunkShipPositions) {
+      if (figureSunk && sunkShipPositions) {
         const allMovesIncludingCurrent = [...userMoves, move];
         await this.markAdjacentCellsAsMisses(
           gameId,
           PlayerType.USER,
           sunkShipPositions,
           allMovesIncludingCurrent,
+          game.boardSize,
         );
       }
     } catch (error) {
@@ -401,11 +355,11 @@ export class GamesService {
               playerType: PlayerType.USER,
             },
           });
-          
+
           if (existingMove) {
             break;
           }
-          
+
           // Wait a bit before retrying (exponential backoff)
           if (i < maxRetries - 1) {
             await new Promise(resolve => setTimeout(resolve, 50 * (i + 1)));
@@ -416,7 +370,7 @@ export class GamesService {
           // Move exists (constraint violation proves it) but we can't retrieve it yet
           // This can happen due to transaction isolation - reload game state and return success
           const currentGame = await this.findOne(gameId, userId);
-          
+
           // Re-check if move exists now
           existingMove = await this.movesRepository.findOne({
             where: {
@@ -426,15 +380,15 @@ export class GamesService {
               playerType: PlayerType.USER,
             },
           });
-          
+
           if (!existingMove) {
             // Still can't find it - this is unusual but treat as duplicate success
             // The constraint violation means the move exists, so return success
             return {
               hit: hitResult.hit,
-              shipSunk: shipSunk || undefined,
+              figureSunk: figureSunk || undefined,
               gameFinished: currentGame.status === GameStatus.FINISHED,
-              winner: currentGame.status === GameStatus.FINISHED 
+              winner: currentGame.status === GameStatus.FINISHED
                 ? (currentGame.winnerId === userId ? 'user' : 'ai')
                 : undefined,
             };
@@ -443,23 +397,22 @@ export class GamesService {
 
         move = existingMove;
         hitResult.hit = existingMove.hit;
-        shipSunk = existingMove.shipSunk || undefined;
-        isDuplicate = true;
-        
+        figureSunk = existingMove.figureSunk || undefined;
+
         // Wait a bit for the other request to finish processing
         await new Promise(resolve => setTimeout(resolve, 100));
-        
+
         // Reload game to get current state (other request should have updated it)
         let currentGame = await this.findOne(gameId, userId);
         if (currentGame.status === GameStatus.FINISHED) {
           return {
             hit: existingMove.hit,
-            shipSunk: existingMove.shipSunk || undefined,
+            figureSunk: existingMove.figureSunk || undefined,
             gameFinished: true,
             winner: currentGame.winnerId === userId ? 'user' : 'ai',
           };
         }
-        
+
         // Verify game state is consistent - check if game should be finished
         const allUserMovesFresh = await this.movesRepository.find({
           where: { gameId, playerType: PlayerType.USER },
@@ -467,15 +420,12 @@ export class GamesService {
         const aiShipsFresh = await this.shipPlacementsRepository.find({
           where: { gameId, playerType: PlayerType.AI },
         });
-        
+
         const allAIShipsSunk = this.gameLogicService.areAllShipsSunk(
-          aiShipsFresh.map((s) => ({
-            shipType: s.shipType,
-            positions: s.positions as Array<{ row: number; col: number }>,
-          })),
+          aiShipsFresh.map((s) => ({ positions: s.positions as Position[] })),
           allUserMovesFresh,
         );
-        
+
         // Reload game again to get latest status before checking
         currentGame = await this.findOne(gameId, userId);
         if (allAIShipsSunk && currentGame.status !== GameStatus.FINISHED) {
@@ -490,17 +440,17 @@ export class GamesService {
           currentGame = await this.findOne(gameId, userId);
           return {
             hit: existingMove.hit,
-            shipSunk: existingMove.shipSunk || undefined,
+            figureSunk: existingMove.figureSunk || undefined,
             gameFinished: true,
             winner: 'user',
           };
         }
-        
+
         // Reload one more time to get latest state after potential AI move
         currentGame = await this.findOne(gameId, userId);
         return {
           hit: existingMove.hit,
-          shipSunk: existingMove.shipSunk || undefined,
+          figureSunk: existingMove.figureSunk || undefined,
           gameFinished: currentGame.status === GameStatus.FINISHED,
           winner: currentGame.status === GameStatus.FINISHED
             ? (currentGame.winnerId === userId ? 'user' : 'ai')
@@ -513,10 +463,7 @@ export class GamesService {
 
     // Check if all AI ships are sunk
     const allAIShipsSunk = this.gameLogicService.areAllShipsSunk(
-      aiShips.map((s) => ({
-        shipType: s.shipType,
-        positions: s.positions as Array<{ row: number; col: number }>,
-      })),
+      aiShips.map((s) => ({ positions: s.positions as Position[] })),
       allUserMoves,
     );
 
@@ -536,7 +483,7 @@ export class GamesService {
         hit: hitResult.hit,
       });
 
-      return { hit: hitResult.hit, shipSunk, gameFinished: true, winner: 'user' };
+      return { hit: hitResult.hit, figureSunk, gameFinished: true, winner: 'user' };
     }
 
     // Persist aiShipsSunk (unchanged unless this move sank a ship above).
@@ -556,27 +503,27 @@ export class GamesService {
       // AI's turn play out in the background so the user's own shot shows up
       // right away instead of waiting for the AI to finish responding.
       this.aiTurnLocks.add(gameId);
-      this.runAITurn(gameId, userId).finally(() => {
+      this.runAITurn(gameId, userId, game.boardSize, game.fleet).finally(() => {
         this.aiTurnLocks.delete(gameId);
       });
     }
     // else: user hit but didn't sink the fleet — they shoot again, AI doesn't move.
 
-    return { hit: hitResult.hit, shipSunk, gameFinished: false };
+    return { hit: hitResult.hit, figureSunk, gameFinished: false };
   }
 
   // Runs the AI's turn in the background after the user's response has already
   // been sent. Fires one shot at a time, each preceded by a short pause and
   // followed by a broadcast, and keeps firing for as long as it keeps hitting.
-  private async runAITurn(gameId: string, userId: string): Promise<void> {
+  private async runAITurn(gameId: string, userId: string, boardSize: number, fleet: FleetEntry[]): Promise<void> {
     try {
       let aiTurnActive = true;
       while (aiTurnActive) {
         await new Promise((resolve) =>
-          setTimeout(resolve, 800 + Math.random() * 200),
+          setTimeout(resolve, 200 + Math.random() * 50),
         );
 
-        const aiMoveResult = await this.makeAIMove(gameId);
+        const aiMoveResult = await this.makeAIMove(gameId, boardSize, fleet);
 
         const userShips = await this.shipPlacementsRepository.find({
           where: { gameId, playerType: PlayerType.USER },
@@ -586,10 +533,7 @@ export class GamesService {
         });
 
         const allUserShipsSunk = this.gameLogicService.areAllShipsSunk(
-          userShips.map((s) => ({
-            shipType: s.shipType,
-            positions: s.positions as Array<{ row: number; col: number }>,
-          })),
+          userShips.map((s) => ({ positions: s.positions as Position[] })),
           aiMoves,
         );
 
@@ -641,7 +585,11 @@ export class GamesService {
     }
   }
 
-  private async makeAIMove(gameId: string): Promise<{ row: number; col: number; hit: boolean }> {
+  private async makeAIMove(
+    gameId: string,
+    boardSize: number,
+    fleet: FleetEntry[],
+  ): Promise<{ row: number; col: number; hit: boolean }> {
     const maxAttempts = 100;
     let attempts = 0;
     let move: Move | null = null;
@@ -651,9 +599,9 @@ export class GamesService {
         where: { gameId, playerType: PlayerType.AI },
       });
 
-      const availablePositions: Array<{ row: number; col: number }> = [];
-      for (let r = 0; r < 10; r++) {
-        for (let c = 0; c < 10; c++) {
+      const availablePositions: Position[] = [];
+      for (let r = 0; r < boardSize; r++) {
+        for (let c = 0; c < boardSize; c++) {
           if (!existingMoves.some((m) => m.row === r && m.col === c)) {
             availablePositions.push({ row: r, col: c });
           }
@@ -668,14 +616,14 @@ export class GamesService {
         where: { gameId, playerType: PlayerType.USER },
       });
       const mappedUserShips = userShips.map((s) => ({
-        shipType: s.shipType,
-        positions: s.positions as Array<{ row: number; col: number }>,
+        positions: s.positions as Position[],
       }));
 
       const { row, col } = this.selectAIMoveTarget(
         availablePositions,
         existingMoves,
-        mappedUserShips,
+        fleet,
+        boardSize,
       );
 
       const existingMove = await this.movesRepository.findOne({
@@ -703,11 +651,11 @@ export class GamesService {
         { row, col, hit: hitResult.hit },
       ];
 
-      let shipSunk: ShipType | undefined;
-      let sunkShipPositions: Array<{ row: number; col: number }> | undefined;
+      let figureSunk: string | undefined;
+      let sunkShipPositions: Position[] | undefined;
       if (hitResult.hit) {
         for (const ship of userShips) {
-          const positions = ship.positions as Array<{ row: number; col: number }>;
+          const positions = ship.positions as Position[];
           const wasAlreadySunk = positions.every((pos) =>
             existingMoves.some(
               (m) => m.row === pos.row && m.col === pos.col && m.hit,
@@ -722,7 +670,7 @@ export class GamesService {
             ),
           );
           if (allHit) {
-            shipSunk = ship.shipType;
+            figureSunk = ship.figureId;
             sunkShipPositions = positions;
             break;
           }
@@ -736,18 +684,19 @@ export class GamesService {
             row,
             col,
             hit: hitResult.hit,
-            shipSunk: shipSunk || null,
+            figureSunk: figureSunk || null,
           });
           move = await this.movesRepository.save(newMove);
 
           // If a ship was sunk, mark all adjacent cells as misses
-          if (shipSunk && sunkShipPositions) {
+          if (figureSunk && sunkShipPositions) {
             const allMovesIncludingCurrent = [...existingMoves, move];
             await this.markAdjacentCellsAsMisses(
               gameId,
               PlayerType.AI,
               sunkShipPositions,
               allMovesIncludingCurrent,
+              boardSize,
             );
           }
         } catch (error) {
@@ -773,92 +722,119 @@ export class GamesService {
     return { row: move.row, col: move.col, hit: move.hit };
   }
 
-  // Picks the AI's next target: hunts randomly until it lands a hit, then
-  // homes in on the damaged ship's neighboring cells (and, once two hits
-  // reveal the ship's orientation, follows that line) instead of firing
-  // blindly across the whole board.
+  // Picks the AI's next target using only what an attacker could fairly
+  // know — its own shot history (hit/miss/which figure that sank) and the
+  // fleet's public composition, never the defender's unrevealed positions.
+  //
+  // - Target mode (some hit cluster isn't fully explained yet): scores every
+  //   untried cell adjacent to a live cluster by how many remaining-figure
+  //   placements (across every figure/orientation still in play) would cover
+  //   both the cluster and that cell — i.e. "which figure could this be, and
+  //   where's its next cell" — and fires at the best-supported one.
+  // - Hunt mode (no live cluster): computes a probability-density map across
+  //   the whole board from every possible placement of every remaining
+  //   figure/orientation that doesn't contradict known hits/misses, and
+  //   fires at the highest-density cell.
   private selectAIMoveTarget(
-    availablePositions: Array<{ row: number; col: number }>,
-    existingMoves: Array<{ row: number; col: number; hit: boolean }>,
-    userShips: Array<{ shipType: ShipType; positions: Array<{ row: number; col: number }> }>,
-  ): { row: number; col: number } {
+    availablePositions: Position[],
+    existingMoves: Array<{ row: number; col: number; hit: boolean; figureSunk?: string | null }>,
+    fleet: FleetEntry[],
+    boardSize: number,
+  ): Position {
+    const hits = existingMoves.filter((m) => m.hit).map((m) => ({ row: m.row, col: m.col }));
+    const misses = existingMoves.filter((m) => !m.hit).map((m) => ({ row: m.row, col: m.col }));
+    const shotCells = [...hits, ...misses];
+    const sunkFigureIds = existingMoves
+      .filter((m) => m.figureSunk)
+      .map((m) => m.figureSunk as string);
+    const remainingFleet = this.gameLogicService.getRemainingFleet(fleet, sunkFigureIds);
+    const liveClusters = this.gameLogicService.getLiveHitClusters(hits, misses, boardSize);
+
+    if (liveClusters.length > 0) {
+      const scores = this.gameLogicService.scoreTargetCandidates(
+        liveClusters,
+        remainingFleet,
+        misses,
+        shotCells,
+        boardSize,
+      );
+      const scored = this.gameLogicService.pickHighestScoringCell(scores, availablePositions);
+      if (scored) return scored;
+      return this.pickUntriedClusterNeighbor(liveClusters, availablePositions, boardSize);
+    }
+
+    // No live cluster: every hit so far belongs to an already-sunk ship, so
+    // exclude those ships' cells and their mandatory gap ring from hunting.
+    const settledClusters = this.gameLogicService.findHitClusters(hits);
+    const gapCells = settledClusters.flatMap((cluster) =>
+      this.gameLogicService.getAdjacentPositionsForShip(cluster, boardSize),
+    );
+    const density = this.gameLogicService.computeHuntDensity(
+      remainingFleet,
+      [...hits, ...misses, ...gapCells],
+      boardSize,
+    );
+    const best = this.gameLogicService.pickHighestScoringCell(density, availablePositions);
+    if (best) return best;
+
+    return availablePositions[Math.floor(Math.random() * availablePositions.length)];
+  }
+
+  // Fallback for the rare case scoring finds no consistent hypothesis at
+  // all: probe the untried orthogonal neighbors of the live clusters directly.
+  private pickUntriedClusterNeighbor(
+    clusters: Position[][],
+    availablePositions: Position[],
+    boardSize: number,
+  ): Position {
     const isAvailable = (row: number, col: number) =>
       availablePositions.some((p) => p.row === row && p.col === col);
 
-    const damagedShips = userShips
-      .map((ship) => ({
-        hits: ship.positions.filter((pos) =>
-          existingMoves.some(
-            (m) => m.row === pos.row && m.col === pos.col && m.hit,
-          ),
-        ),
-        size: ship.positions.length,
-      }))
-      .filter(({ hits, size }) => hits.length > 0 && hits.length < size);
-
-    for (const { hits } of damagedShips) {
-      if (hits.length >= 2) {
-        // Orientation is known: extend the line from both ends.
-        const sameRow = hits.every((h) => h.row === hits[0].row);
-        let candidates: Array<{ row: number; col: number }> = [];
-
-        if (sameRow) {
-          const row = hits[0].row;
-          const cols = hits.map((h) => h.col);
-          candidates = [
-            { row, col: Math.min(...cols) - 1 },
-            { row, col: Math.max(...cols) + 1 },
-          ];
-        } else {
-          const col = hits[0].col;
-          const rows = hits.map((h) => h.row);
-          candidates = [
-            { row: Math.min(...rows) - 1, col },
-            { row: Math.max(...rows) + 1, col },
-          ];
-        }
-
-        candidates = candidates.filter(
-          (c) => c.row >= 0 && c.row < 10 && c.col >= 0 && c.col < 10 && isAvailable(c.row, c.col),
-        );
-        if (candidates.length > 0) {
-          return candidates[Math.floor(Math.random() * candidates.length)];
-        }
-      } else {
-        // Single hit, orientation unknown yet: try the four neighbors.
-        const hit = hits[0];
-        const candidates = [
-          { row: hit.row - 1, col: hit.col },
-          { row: hit.row + 1, col: hit.col },
-          { row: hit.row, col: hit.col - 1 },
-          { row: hit.row, col: hit.col + 1 },
-        ].filter(
-          (c) => c.row >= 0 && c.row < 10 && c.col >= 0 && c.col < 10 && isAvailable(c.row, c.col),
-        );
-        if (candidates.length > 0) {
-          return candidates[Math.floor(Math.random() * candidates.length)];
+    const candidates: Position[] = [];
+    for (const cluster of clusters) {
+      for (const cell of cluster) {
+        const neighbors: Position[] = [
+          { row: cell.row - 1, col: cell.col },
+          { row: cell.row + 1, col: cell.col },
+          { row: cell.row, col: cell.col - 1 },
+          { row: cell.row, col: cell.col + 1 },
+        ];
+        for (const n of neighbors) {
+          if (
+            n.row >= 0 &&
+            n.row < boardSize &&
+            n.col >= 0 &&
+            n.col < boardSize &&
+            isAvailable(n.row, n.col) &&
+            !candidates.some((c) => c.row === n.row && c.col === n.col)
+          ) {
+            candidates.push(n);
+          }
         }
       }
     }
 
-    // No damaged ship to pursue (or its neighbors are all already shot): hunt randomly.
+    if (candidates.length > 0) {
+      return candidates[Math.floor(Math.random() * candidates.length)];
+    }
     return availablePositions[Math.floor(Math.random() * availablePositions.length)];
   }
 
   private async markAdjacentCellsAsMisses(
     gameId: string,
     playerType: PlayerType,
-    shipPositions: Array<{ row: number; col: number }>,
+    shipPositions: Position[],
     existingMoves: Array<{ row: number; col: number }>,
+    boardSize: number,
   ): Promise<void> {
-    const adjacentPositions = this.gameLogicService.getAdjacentPositionsForShip(shipPositions);
-    
+    const adjacentPositions = this.gameLogicService.getAdjacentPositionsForShip(shipPositions, boardSize);
+
     for (const adjPos of adjacentPositions) {
       // Skip if this position was already shot
       const alreadyShot = existingMoves.some(
         (m) => m.row === adjPos.row && m.col === adjPos.col,
       );
-      
+
       if (alreadyShot) {
         continue;
       }
@@ -881,7 +857,7 @@ export class GamesService {
             row: adjPos.row,
             col: adjPos.col,
             hit: false,
-            shipSunk: null,
+            figureSunk: null,
           });
           await this.movesRepository.save(missMove);
         } catch (error) {
@@ -919,4 +895,3 @@ export class GamesService {
     await statsRepo.save(stats);
   }
 }
-

@@ -1,28 +1,37 @@
-import { IsArray, IsEnum, ValidateNested, ArrayMinSize, ArrayMaxSize, IsNumber, Min, Max } from 'class-validator';
+import { IsArray, ValidateNested, ArrayMinSize, ArrayMaxSize, IsNumber, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
-import { ShipType } from '../entities/ship-placement.entity';
+import { IsFigureId } from './fleet-entry.dto';
+
+// Generous static ceiling — real per-game bounds are enforced in
+// GamesService against the game's configured board size, since
+// class-validator can't read a specific game's boardSize at decoration time.
+const MAX_BOARD_COORDINATE = 39;
+
+// The largest catalog figure (digit "8") is 13 cells; 20 leaves headroom
+// for future additions without needing another DTO change.
+const MAX_POSITIONS_PER_FIGURE = 20;
 
 export class PositionDto {
   @IsNumber()
   @Min(0)
-  @Max(9)
+  @Max(MAX_BOARD_COORDINATE)
   row: number;
 
   @IsNumber()
   @Min(0)
-  @Max(9)
+  @Max(MAX_BOARD_COORDINATE)
   col: number;
 }
 
 export class ShipPlacementDto {
-  @IsEnum(ShipType)
-  shipType: ShipType;
+  @IsFigureId()
+  figureId: string;
 
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => PositionDto)
-  @ArrayMinSize(2)
-  @ArrayMaxSize(5)
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_POSITIONS_PER_FIGURE)
   positions: PositionDto[];
 }
 
@@ -30,8 +39,6 @@ export class PlaceShipsDto {
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => ShipPlacementDto)
-  @ArrayMinSize(5)
-  @ArrayMaxSize(5)
+  @ArrayMinSize(1)
   ships: ShipPlacementDto[];
 }
-

@@ -8,7 +8,7 @@ import {
   Unique,
 } from 'typeorm';
 import { Game } from './game.entity';
-import { ShipType, PlayerType } from './ship-placement.entity';
+import { PlayerType } from './ship-placement.entity';
 
 @Entity('moves')
 @Unique(['gameId', 'playerType', 'row', 'col'])
@@ -35,8 +35,8 @@ export class Move {
   @Column({ type: 'boolean' })
   hit: boolean;
 
-  @Column({ name: 'ship_sunk', nullable: true, type: 'varchar' })
-  shipSunk: ShipType | null;
+  @Column({ name: 'figure_sunk', nullable: true, type: 'varchar', length: 64 })
+  figureSunk: string | null;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;

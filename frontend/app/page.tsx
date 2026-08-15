@@ -13,13 +13,13 @@ interface Game {
   createdAt: string;
   finishedAt?: string;
   winnerId?: string;
+  boardSize?: number;
 }
 
 export default function HomePage() {
   const { user, loading } = useAuth();
   const router = useRouter();
   const [games, setGames] = useState<Game[]>([]);
-  const [creating, setCreating] = useState(false);
 
   useEffect(() => {
     if (!loading && !user) {
@@ -38,17 +38,8 @@ export default function HomePage() {
     }
   };
 
-  const handleNewGame = async () => {
-    setCreating(true);
-    try {
-      const response = await api.post('/games', { aiOpponent: true });
-      router.push(`/game/${response.data.id}`);
-    } catch (error) {
-      console.error('Failed to create game:', error);
-      alert('Failed to create game. Please try again.');
-    } finally {
-      setCreating(false);
-    }
+  const handleNewGame = () => {
+    router.push('/new-game');
   };
 
   if (loading) {
@@ -75,10 +66,9 @@ export default function HomePage() {
           </p>
           <button
             onClick={handleNewGame}
-            disabled={creating}
-            className="bg-blue-600 text-white px-6 py-3 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            className="bg-blue-600 text-white px-6 py-3 rounded-lg hover:bg-blue-700 transition-colors"
           >
-            {creating ? 'Creating...' : 'New Game'}
+            New Game
           </button>
         </div>
 
@@ -97,6 +87,11 @@ export default function HomePage() {
                     <span className="text-sm text-gray-600 ml-2">
                       {game.status}
                     </span>
+                    {game.boardSize && (
+                      <span className="text-sm text-gray-400 ml-2">
+                        {game.boardSize}×{game.boardSize}
+                      </span>
+                    )}
                   </div>
                   <div className="text-sm text-gray-500">
                     {new Date(game.createdAt).toLocaleDateString()}
